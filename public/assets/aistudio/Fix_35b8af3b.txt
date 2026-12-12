@@ -1,0 +1,146 @@
+Ниже — готовая техническая инструкция, которую можно целиком скопировать и отправить другому ИИ как ТЗ на исправление звука для itch.io.
+Инструкция для ИИ: почему .ogg играет в dev, но пропадает на itch.io, и как это исправить
+Диагноз: 6 главных причин поломки после билда и выкладки на itch.io
+
+    Абсолютные пути / вместо относительных ./ (главная причина №1)
+
+        Игры на itch.io запускаются внутри <iframe> из подпапки CDN вида https://html-classic.itch.zone/html/1234567/index.html.
+
+        Если в коде указано /music/theme.ogg, браузер запрашивает https://html-classic.itch.zone/music/theme.ogg и получает 404.
+
+        В vite.config.ts отсутствует base: './', из-за чего сборщик тоже генерирует пути от корня /assets/....
+
+    Файлы не попадают в итоговую папку dist/
+
+        Если .ogg лежат вне public/ (например, в корне проекта или в src/audio/) и на них ссылаются строкой new Audio('./audio/bgm.ogg'), Vite/Webpack не копирует их в dist/. В dev они могут открываться сервером, а в dist/ их вообще нет.
+
+        Решение: либо класть файлы в public/music/... и обращаться через ${import.meta.env.BASE_URL}music/..., либо делать явный ES-импорт (import bgmUrl from './assets/bgm.ogg') — тогда бандлер скопирует файл в dist/assets/ и вернёт корректный URL.
+
+    Регистр букв, пробелы и спецсимволы в именах файлов
+
+        На Windows/macOS локально Track.ogg и track.ogg совпадают, а на Linux-серверах itch.io — это разные файлы (404).
+
+        Пробелы в URL без кодирования (encodeURIComponent) на части веб-серверов ломают загрузку.
+
+        Решение: переименовать файлы в snake_case (латиница, нижний регистр, без пробелов: night_theme.ogg) либо кодировать имя через encodeURIComponent(fileName).
+
+    Блокировка автозапуска (Autoplay Policy) внутри cross-origin <iframe> itch.io
+
+        Внутри iframe на itch.io браузер жёстко блокирует audio.play() и держит AudioContext в состоянии 'suspended' до первого жеста пользователя внутри самого iframe.
+
+        Если музыка запускается только при монтировании компонента (useEffect) или до клика, play() молча отклоняется (rejected Promise), а повторной попытки запуска после клика нет.
+
+    Safari / iOS не воспроизводят .ogg (Ogg Vorbis)
+
+        Chrome, Firefox, Edge и Android поддерживают .ogg (Vorbis/Opus), а Safari (macOS/iOS) — нет (или только специфические потоки Opus). Игрок с Mac/iPhone на itch.io услышит тишину.
+
+        Решение: отдавать пару форматов .ogg + .mp3/.m4a (например, через Howler.js: src: ['./music/bgm.ogg', './music/bgm.mp3']) или HTMLAudioElement с двумя <source> / fallback при событии error.
+
+    Потеря звука при прогоне через Web Audio (createMediaElementSource)
+
+        Если HTMLAudioElement подключён к AudioContext.createMediaElementSource(audio), но сам AudioContext остался suspended, либо audio.play() вызван до ctx.resume(), звука не будет вообще, даже если ползунок воспроизведения идёт.
+
+Обязательный план исправлений (выполнить по шагам)
+
+Шаг 1. Настроить сборщик (vite.config.ts)
+Убедиться, что базовый путь относительный:
+Ts
+
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  base: './',
+});
+
+(Если на проекте используется Webpack/CRA — задать "homepage": "./" в package.json; в Next.js — assetPrefix: './' при static export).
+
+Шаг 2. Правильно разместить и адресовать файлы
+
+    Перенести всю музыку в public/music/ (например, public/music/theme_01.ogg).
+
+    Назвать файлы в snake_case без пробелов и кириллицы (или кодировать имя через encodeURIComponent).
+
+    Формировать путь только так:
+
+Ts
+
+const base = import.meta.env.BASE_URL ?? './'; // при base: './' это './'
+const url = `${base}music/${encodeURIComponent(fileName)}`;
+
+    Запретить в коде любые пути к ресурсам, начинающиеся с / ('/music/...', '/assets/...').
+
+Шаг 3. Добавить fallback по формату (для Safari/iOS) и обработчик ошибок загрузки
+Если используется Howler.js:
+Ts
+
+const music = new Howl({
+  src: [`${base}music/theme.ogg`, `${base}music/theme.mp3`],
+  loop: true,
+  volume: 0.5,
+  html5: true, // важно для длинных треков, чтобы не тормозить загрузку и не упираться в декодер памяти
+  onloaderror: (_id, err) => console.error('Music load error:', err),
+  onplayerror: () => {
+    music.once('unlock', () => music.play());
+  },
+});
+
+Если используется нативный Audio / Web Audio:
+
+    Всегда ловить ошибку загрузки audio.addEventListener('error', ...) и пробовать резервный .mp3 / .m4a (или проверять audio.canPlayType('audio/ogg; codecs="vorbis"')).
+
+    Не включать html5: false / полное декодирование в RAM без необходимости для 3–5-минутных треков — на слабых устройствах или в Safari decodeAudioData на .ogg падает.
+
+Шаг 4. Надёжно разблокировать звук после первого клика в iframe
+Сделать глобальный слушатель разблокировки (и для AudioContext, и для отложенного запуска музыки):
+Ts
+
+let unlocked = false;
+let wantMusic = true;
+
+const unlockAudio = async () => {
+  if (audioCtx && audioCtx.state === 'suspended') {
+    await audioCtx.resume().catch(() => {});
+  }
+  if (wantMusic && audioEl.paused) {
+    try {
+      await audioEl.play();
+      unlocked = true;
+    } catch {
+      // браузер ещё не разрешил — оставляем слушатели активными
+      return;
+    }
+  } else {
+    unlocked = true;
+  }
+
+  if (unlocked) {
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+  }
+};
+
+window.addEventListener('pointerdown', unlockAudio, { passive: true });
+window.addEventListener('keydown', unlockAudio, { passive: true });
+
+(Не удалять слушатели до успешного play() / resume(), иначе первый фокус без жеста заблокирует музыку навсегда.)
+
+Шаг 5. Локальная проверка именно production-сборки (имитация itch.io)
+Нельзя проверять звук только через npm run dev. Перед архивацией для itch.io обязательно:
+
+    Выполнить npm run build.
+
+    Убедиться, что в dist/music/ физически лежат все .ogg (и запасные .mp3) файлы и их имена 1-в-1 совпадают по регистру с путями в коде.
+
+    Проверить содержимое dist/index.html и JS-бандлов: в путях к music/ не должно быть ведущего слэша /music/.
+
+    Поднять локальный статический сервер из подпапки (имитация URL на itch.io!), например:
+    Bash
+
+    # из папки ВЫШЕ dist, чтобы URL был http://localhost:8080/dist/
+    npx serve . -p 8080
+
+    и открыть именно http://localhost:8080/dist/ во вкладке браузера (проверить Network -> статус 200, Content-Type audio/ogg и отсутствие 404 в консоли).
+
+    Собрать zip так, чтобы index.html находился в корне архива (а не внутри вложенной папки dist/index.html).
+
+Если коротко суммировать для другого ИИ одной строкой: почти всегда причина в том, что на itch.io игра открывается из подпапки в cross-origin <iframe>, поэтому ломаются пути вида /music/... (нужен base: './' и файлы в public/music/), бьётся регистр/пробелы в именах, не срабатывает autoplay без повторного play() на pointerdown/keydown, либо тестируют в Safari без .mp3-фолбэка.
